@@ -5159,6 +5159,11 @@ export const LabViewport3D: React.FC<LabViewport3DProps> = ({
   onOpenTrashBin,
 }) => {
   const mountRef = useRef<HTMLDivElement | null>(null);
+  // Throttle chiếu nhãn overlay (xem updateProjectedOverlays): tối đa
+  // ~20 lần/giây + một lần trailing để trạng thái cuối luôn đúng.
+  const lastOverlayUpdateMsRef = useRef(0);
+  const overlayTrailingTimerRef = useRef<number | null>(null);
+  const updateProjectedOverlaysRef = useRef<() => void>(() => {});
   const webglMountedRef = useRef(false);
   const [webglStatus, setWebglStatus] = useState<
     'ok' | 'context-lost' | 'unsupported'
@@ -11783,6 +11788,25 @@ export const LabViewport3D: React.FC<LabViewport3DProps> = ({
     // kéo đã cập nhật trực tiếp lên object Three.js, không cần overlay React.
     if (laserOpticsDraggingRef.current) return;
 
+    // Throttle 50 ms: hàm này gọi setState (số đọc góc camera, nhãn, huy
+    // hiệu tủ) nên mỗi lần gọi là một lần React re-render cả khung nhìn.
+    // Khi xoay camera, nó từng chạy MỖI khung hình — trên điện thoại,
+    // riêng chi phí re-render này đã đủ làm xoay ì và nóng máy dù phòng
+    // trống. 20 lần/giây là đủ mượt cho nhãn/số đọc; lần gọi bị bỏ qua
+    // được hẹn trailing để trạng thái cuối (thả tay) luôn cập nhật đúng.
+    const overlayNowMs = performance.now();
+    if (overlayNowMs - lastOverlayUpdateMsRef.current < 50) {
+      if (overlayTrailingTimerRef.current === null) {
+        overlayTrailingTimerRef.current = window.setTimeout(() => {
+          overlayTrailingTimerRef.current = null;
+          lastOverlayUpdateMsRef.current = 0;
+          updateProjectedOverlaysRef.current();
+        }, 55);
+      }
+      return;
+    }
+    lastOverlayUpdateMsRef.current = overlayNowMs;
+
     const camera = cameraRef.current;
     const mount = mountRef.current;
     const orbit = orbitRef.current;
@@ -12158,6 +12182,7 @@ export const LabViewport3D: React.FC<LabViewport3DProps> = ({
       }
     }
   }, []);
+  updateProjectedOverlaysRef.current = updateProjectedOverlays;
 
     // 1. Initialize Three.js WebGLRenderer, Daylight Lab Scene, OrbitControls & Direct Physical Manipulation
   useEffect(() => {
@@ -12302,13 +12327,17 @@ export const LabViewport3D: React.FC<LabViewport3DProps> = ({
     try {
       // Studio PBR Environment reflections via RoomEnvironment + PMREMGenerator
       const pmremGenerator = new THREE.PMREMGenerator(renderer);
+      const roomEnvironment = new RoomEnvironment();
       try {
         scene.environment = pmremGenerator.fromScene(
-          new RoomEnvironment(),
+          roomEnvironment,
           0.04,
         ).texture;
       } finally {
         pmremGenerator.dispose();
+        // Cảnh tạm RoomEnvironment chỉ dùng để nướng texture môi trường;
+        // không dọn thì mỗi lần dựng lại phòng là rò một cảnh GPU.
+        OpenLabAssetLoader.disposeObject3D(roomEnvironment);
       }
 
     const isInitialPortraitMobile = width < 768 && width < height;
@@ -12379,23 +12408,31 @@ export const LabViewport3D: React.FC<LabViewport3DProps> = ({
       DEFAULT_LAB_GRAPHICS_SETTINGS,
       () => requestRender(),
     );
+    // Anisotropy trang trí tường/kệ chặn ở 8: điện thoại thường báo 16,
+    // lấy mẫu texture xiên 16x trên ~27 megapixel texture bảng tường là
+    // tốn băng thông GPU mà mắt gần như không phân biệt được với 8x.
+    // (Mô hình xương giữ nguyên giá trị gốc theo yêu cầu của Tran.)
+    const decorAnisotropy = Math.min(
+      8,
+      renderer.capabilities.getMaxAnisotropy(),
+    );
     // Treo Bảng Tuần Hoàn Nguyên Tố Hóa Học 3D (In Pictures) trên vách tường bên phải phòng thí nghiệm
     const periodicTableWall = buildPeriodicTableWall3D(
-      renderer.capabilities.getMaxAnisotropy(),
+      decorAnisotropy,
       effectiveLiteMode,
     );
     benchGroup.add(periodicTableWall.group);
     periodicTableWallRef.current = periodicTableWall;
     // Treo Bảng Mã Di Truyền 3D (64 Codon mARN) kế bên Bảng Tuần Hoàn trên tường phải
     const codonWall = buildCodonWall3D(
-      renderer.capabilities.getMaxAnisotropy(),
+      decorAnisotropy,
       effectiveLiteMode,
     );
     benchGroup.add(codonWall.group);
     codonWallRef.current = codonWall;
     // Treo Bảng Tương Tác Hệ Thống 5 Giới Sinh Vật 3D trên vách tường bên trái phòng thí nghiệm
     const fiveKingdomsWall = buildFiveKingdomsWall3D(
-      renderer.capabilities.getMaxAnisotropy(),
+      decorAnisotropy,
       effectiveLiteMode,
       () => requestRender(),
     );
@@ -12403,7 +12440,7 @@ export const LabViewport3D: React.FC<LabViewport3DProps> = ({
     fiveKingdomsWallRef.current = fiveKingdomsWall;
     // Treo Bảng Dãy Hoạt Động Hóa Học 3D trên tường sau, bên trái bảng đen
     const reactivityWall = buildReactivityWall3D(
-      renderer.capabilities.getMaxAnisotropy(),
+      decorAnisotropy,
       effectiveLiteMode,
       () => requestRender(),
     );
@@ -12411,14 +12448,14 @@ export const LabViewport3D: React.FC<LabViewport3DProps> = ({
     reactivityWallRef.current = reactivityWall;
     // Trưng bày 4 Mô hình Nguyên tử 3D (Dalton, Thomson, Rutherford, Bohr) trên 2 tầng Kệ Gỗ Treo Tường bên phải
     const shelfAtomicGallery = buildShelfAtomicGallery3D(
-      renderer.capabilities.getMaxAnisotropy(),
+      decorAnisotropy,
       effectiveLiteMode,
     );
     benchGroup.add(shelfAtomicGallery.group);
     shelfAtomicGalleryRef.current = shelfAtomicGallery;
     // Trưng bày 2 Mô hình DNA & RNA 3D trên kệ trên (Tầng 2) của Kệ Gỗ Treo Tường bên phải bảng đen
     const shelfDnaRnaGallery = buildShelfDnaRnaGallery3D(
-      renderer.capabilities.getMaxAnisotropy(),
+      decorAnisotropy,
       effectiveLiteMode,
     );
     benchGroup.add(shelfDnaRnaGallery.group);
@@ -16616,7 +16653,7 @@ export const LabViewport3D: React.FC<LabViewport3DProps> = ({
               ch.position.copy(pt);
             }
           }
-          if (hasParticles && !isSoftwareGl) {
+          if (hasParticles && !isSoftwareGl && !qualityGovernor.isDegraded()) {
             needsMoreFrames = true;
           }
         }
@@ -16639,6 +16676,15 @@ export const LabViewport3D: React.FC<LabViewport3DProps> = ({
             needsMoreFrames = true;
           }
         }
+        // Hoạt hình trang trí kệ nguyên tử/DNA ép vẽ lại TOÀN cảnh mỗi
+        // khung hình, kể cả phòng trống và người dùng không làm gì — trên
+        // điện thoại đây là tải GPU liên tục không nghỉ, góp phần làm
+        // trình duyệt ngắt WebGL khi xoay. Khi governor đã phải hạ chất
+        // lượng (máy đuối), ngừng ép khung hình vì trang trí trừ khi
+        // người dùng đang chọn/rê đúng món trang trí đó; máy khỏe giữ
+        // nguyên hoạt hình như cũ. (Hoạt hình xương giữ nguyên theo yêu
+        // cầu của Tran — không gating ở đây.)
+        const governorDegraded = qualityGovernor.isDegraded();
         if (shelfAtomicGalleryRef.current) {
           shelfAtomicGalleryRef.current.update(
             performance.now() * 0.001,
@@ -16647,7 +16693,7 @@ export const LabViewport3D: React.FC<LabViewport3DProps> = ({
             hoveredShelfAtomIdRef.current,
           );
           if (
-            !isSoftwareGl ||
+            (!isSoftwareGl && !governorDegraded) ||
             selectedShelfAtomIdRef.current !== null ||
             hoveredShelfAtomIdRef.current !== null
           ) {
@@ -16655,6 +16701,9 @@ export const LabViewport3D: React.FC<LabViewport3DProps> = ({
           }
         }
         if (shelfDnaRnaGalleryRef.current) {
+          const dnaInteracting =
+            selectedShelfMolKindRef.current !== null ||
+            hoveredShelfMolKindRef.current !== null;
           shelfDnaRnaGalleryRef.current.update(dt, {
             selectedKind: selectedShelfMolKindRef.current,
             hoveredKind: hoveredShelfMolKindRef.current,
@@ -16662,12 +16711,15 @@ export const LabViewport3D: React.FC<LabViewport3DProps> = ({
             hoveredPart: hoveredShelfMolPartRef.current,
             selectedCodonIndex: selectedShelfMolCodonIdxRef.current,
             showCodons: shelfMolShowCodonsRef.current,
-            autoRotate: shelfMolAutoRotateRef.current,
+            autoRotate:
+              shelfMolAutoRotateRef.current &&
+              (!governorDegraded || dnaInteracting),
           });
           if (
-            (!isSoftwareGl && shelfMolAutoRotateRef.current) ||
-            selectedShelfMolKindRef.current !== null ||
-            hoveredShelfMolKindRef.current !== null
+            (!isSoftwareGl &&
+              !governorDegraded &&
+              shelfMolAutoRotateRef.current) ||
+            dnaInteracting
           ) {
             needsMoreFrames = true;
           }
@@ -26002,6 +26054,15 @@ export const LabViewport3D: React.FC<LabViewport3DProps> = ({
         return;
       }
 
+      // Đang giữ chuột (xoay camera bằng OrbitControls): bỏ qua toàn bộ
+      // hover raycast bên dưới. Trước đây mỗi pointermove lúc xoay đều
+      // raycast qua hàng trăm mesh trang trí tường/kệ (bảng tuần hoàn,
+      // codon, 5 giới, kệ nguyên tử/DNA, đồ nội thất) — CPU tốn vô ích
+      // vì hover không có ý nghĩa khi đang giữ chuột xoay.
+      if (e.buttons !== 0) {
+        return;
+      }
+
       // Hover cursor affordance & dynamic non-intrusive hover tooltip when not dragging
       if (
         e.clientX < rect.left ||
@@ -31488,10 +31549,11 @@ export const LabViewport3D: React.FC<LabViewport3DProps> = ({
       renderDirty = false;
       try {
         const restorePmrem = new THREE.PMREMGenerator(renderer);
+        const restoreRoomEnvironment = new RoomEnvironment();
         try {
           const prevEnv = scene.environment;
           scene.environment = restorePmrem.fromScene(
-            new RoomEnvironment(),
+            restoreRoomEnvironment,
             0.04,
           ).texture;
           if (prevEnv && prevEnv !== scene.environment) {
@@ -31499,6 +31561,7 @@ export const LabViewport3D: React.FC<LabViewport3DProps> = ({
           }
         } finally {
           restorePmrem.dispose();
+          OpenLabAssetLoader.disposeObject3D(restoreRoomEnvironment);
         }
         const texKeys = [
           'map',

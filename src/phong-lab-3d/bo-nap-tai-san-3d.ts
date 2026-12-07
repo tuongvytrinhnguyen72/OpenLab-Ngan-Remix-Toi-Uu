@@ -143,7 +143,12 @@ export class OpenLabAssetLoader {
     const clonedRoot = cached.root.clone(true);
     const clonedMaterialMap = new Map<THREE.Material, THREE.Material>();
     clonedRoot.traverse((child) => {
-      if (child instanceof THREE.Mesh || child instanceof THREE.LineSegments) {
+      if (
+        child instanceof THREE.Mesh ||
+        child instanceof THREE.LineSegments ||
+        child instanceof THREE.Line ||
+        child instanceof THREE.Points
+      ) {
         if (child.geometry) {
           child.geometry = child.geometry.clone();
         }
@@ -198,52 +203,76 @@ export class OpenLabAssetLoader {
     };
   }
 
+  /**
+   * Các khe texture trên vật liệu Three.js. GPU chỉ giải phóng texture
+   * khi gọi dispose() tường minh — JS GC KHÔNG tự giải phóng bộ nhớ GPU.
+   * Trước đây dispose bị chặn bởi cờ `userData.ownsTexture` mà đa số vật
+   * liệu thủ tục không đặt, nên CanvasTexture (nhãn, mặt đồng hồ, gỗ,
+   * màn LED) và các khe emissive/roughness/normal không bao giờ được
+   * giải phóng: dùng càng lâu bộ nhớ GPU càng phình, trên điện thoại
+   * góp phần làm trình duyệt ngắt WebGL. Nay dọn mọi khe, không chờ cờ.
+   *
+   * An toàn khi texture còn được nguyên mẫu trong cache (hoặc món khác)
+   * dùng chung: Three.js tự tải lại (re-upload) texture đã dispose ở
+   * khung hình sau — chỉ tốn một lần tải lại, không hỏng hình.
+   */
+  private static readonly TEXTURE_SLOTS = [
+    'map',
+    'normalMap',
+    'roughnessMap',
+    'metalnessMap',
+    'emissiveMap',
+    'aoMap',
+    'alphaMap',
+    'bumpMap',
+    'displacementMap',
+    'envMap',
+    'lightMap',
+  ] as const;
+
+  private static disposeMaterialWithTextures(mat: THREE.Material): void {
+    const seen = new Set<THREE.Texture>();
+    for (const slot of OpenLabAssetLoader.TEXTURE_SLOTS) {
+      const tex = (mat as unknown as Record<string, unknown>)[slot];
+      if (tex instanceof THREE.Texture && !seen.has(tex)) {
+        seen.add(tex);
+        tex.dispose();
+      }
+    }
+    mat.dispose();
+  }
+
   static disposeObject3D(
     object: THREE.Object3D,
-    disposeAllTextures = false,
+    // Tham số cũ giữ để tương thích các chỗ gọi hiện có; nay luôn dọn
+    // mọi texture nên giá trị này không còn tác dụng.
+    _disposeAllTextures = false,
   ): void {
-    const textureKeys = [
-      'map',
-      'normalMap',
-      'roughnessMap',
-      'metalnessMap',
-      'emissiveMap',
-      'aoMap',
-      'alphaMap',
-      'bumpMap',
-    ] as const;
-    const disposeMaterial = (mat: THREE.Material | null | undefined) => {
-      if (!mat) return;
-      const shouldDisposeTex = Boolean(mat.userData?.ownsTexture || disposeAllTextures);
-      if (shouldDisposeTex) {
-        const rec = mat as unknown as Record<string, unknown>;
-        for (const key of textureKeys) {
-          const tex = rec[key];
-          if (tex && typeof (tex as THREE.Texture).dispose === 'function') {
-            (tex as THREE.Texture).dispose();
-          }
-        }
-      }
-      mat.dispose();
-    };
-
+    void _disposeAllTextures;
     object.traverse((child) => {
       if (
         child instanceof THREE.Mesh ||
         child instanceof THREE.LineSegments ||
         child instanceof THREE.Line ||
+        // Tia lửa phản ứng là THREE.Points — phải dọn như Mesh, nếu
+        // không mỗi lần dọn món khỏi bàn là rò một BufferGeometry +
+        // PointsMaterial.
         child instanceof THREE.Points
       ) {
         if (child.geometry) {
           child.geometry.dispose();
         }
-        if (Array.isArray(child.material)) {
-          child.material.forEach((m) => disposeMaterial(m));
-        } else if (child.material) {
-          disposeMaterial(child.material as THREE.Material);
+        const mats = Array.isArray(child.material)
+          ? child.material
+          : [child.material];
+        for (const m of mats) {
+          if (m) OpenLabAssetLoader.disposeMaterialWithTextures(m);
         }
       } else if (child instanceof THREE.Sprite) {
-        disposeMaterial(child.material);
+        const smat = child.material;
+        if (smat) {
+          OpenLabAssetLoader.disposeMaterialWithTextures(smat);
+        }
       }
     });
   }

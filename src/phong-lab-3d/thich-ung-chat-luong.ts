@@ -60,21 +60,44 @@ export interface QualityGovernor {
   currentPixelRatio: () => number;
   /** Có nên tắt bóng đổ không (máy vẫn chậm ở nấc thấp nhất). */
   shadowsOff: () => boolean;
+  /**
+   * Governor đã phải hạ chất lượng so với nấc khởi đầu chưa (hạ pixelRatio
+   * hoặc tắt bóng). Dùng để ngừng các hoạt hình trang trí ép vẽ liên tục
+   * (kệ nguyên tử/DNA/hạt nơ-ron) khi máy đang đuối — máy khỏe không đổi.
+   */
+  isDegraded: () => boolean;
 }
 
 /** Khung hình chậm hơn 24 ms (~dưới 42 FPS) thì hạ chất lượng. */
 export const GOVERNOR_SLOW_FRAME_MS = 24;
 /** Khung hình nhanh hơn 14 ms (~trên 70 FPS) thì tăng chất lượng lại. */
 export const GOVERNOR_FAST_FRAME_MS = 14;
+/**
+ * Cửa sổ đánh giá governor. Trước đây chờ đủ 2 giây + 20 khung hình mới
+ * hạ nấc đầu tiên: trên điện thoại khung hình 100–300 ms thì phải 4–6
+ * giây máy chạy quá tải mới được giảm tải, đủ lâu để trình duyệt ngắt
+ * WebGL (lỗi "WebGL không phản hồi" khi xoay phòng trống). Nay đánh giá
+ * sớm hơn: 750 ms / 8 khung hình, và khung hình rất chậm (> 50 ms, dưới
+ * 20 FPS) thì chỉ cần 500 ms / 4 khung hình.
+ */
+export const GOVERNOR_WINDOW_MS = 750;
+export const GOVERNOR_WINDOW_MIN_FRAMES = 8;
+export const GOVERNOR_SEVERE_FRAME_MS = 50;
+export const GOVERNOR_SEVERE_WINDOW_MS = 500;
+export const GOVERNOR_SEVERE_MIN_FRAMES = 4;
 
 export function createQualityGovernor(maxPixelRatio: number): QualityGovernor {
   let stepIndex = PIXEL_RATIO_STEPS.findIndex((r) => r <= maxPixelRatio);
   if (stepIndex < 0) stepIndex = PIXEL_RATIO_STEPS.length - 1;
+  const initialStepIndex = stepIndex;
   let shadowsOff = false;
   let windowStartMs: number | null = null;
   let windowFrames = 0;
   let windowTotalMs = 0;
-  let lastChangeMs = 0;
+  // -Infinity: lần hạ nấc đầu tiên không bị cooldown chặn (nowMs là
+  // performance.now() nên trong thực tế cũng vậy; viết tường minh để
+  // đúng cả khi đồng hồ bắt đầu gần 0).
+  let lastChangeMs = Number.NEGATIVE_INFINITY;
   let fastWindows = 0;
 
   const observeFrame = (frameMs: number, nowMs: number): 'down' | 'up' | null => {
@@ -85,13 +108,26 @@ export function createQualityGovernor(maxPixelRatio: number): QualityGovernor {
     }
     windowFrames += 1;
     windowTotalMs += frameMs;
-    // Đánh giá mỗi cửa sổ ~2 giây khung hình liên tiếp.
-    if (nowMs - windowStartMs < 2000 || windowFrames < 20) return null;
-    const avgMs = windowTotalMs / windowFrames;
+    const windowElapsedMs = nowMs - windowStartMs;
+    const windowAvgMs = windowTotalMs / windowFrames;
+    // Đánh giá sớm (xem GOVERNOR_WINDOW_MS): cửa sổ thường 750 ms / 8
+    // khung hình; khung hình rất chậm thì 500 ms / 4 khung hình là đủ
+    // kết luận máy đang quá tải, hạ tải ngay thay vì chờ đủ 2 giây.
+    const windowReady =
+      (windowElapsedMs >= GOVERNOR_WINDOW_MS &&
+        windowFrames >= GOVERNOR_WINDOW_MIN_FRAMES) ||
+      (windowElapsedMs >= GOVERNOR_SEVERE_WINDOW_MS &&
+        windowFrames >= GOVERNOR_SEVERE_MIN_FRAMES &&
+        windowAvgMs > GOVERNOR_SEVERE_FRAME_MS);
+    if (!windowReady) return null;
+    const avgMs = windowAvgMs;
     windowStartMs = null;
     windowFrames = 0;
     windowTotalMs = 0;
-    if (nowMs - lastChangeMs < 2000) return null;
+    // Chống dao động: hai lần đổi nấc cách nhau tối thiểu 2 giây, nhưng
+    // khi khung hình rất chậm thì rút còn 800 ms để thoát quá tải nhanh.
+    const cooldownMs = avgMs > GOVERNOR_SEVERE_FRAME_MS ? 800 : 2000;
+    if (nowMs - lastChangeMs < cooldownMs) return null;
     if (avgMs > GOVERNOR_SLOW_FRAME_MS) {
       fastWindows = 0;
       if (stepIndex < PIXEL_RATIO_STEPS.length - 1) {
@@ -133,5 +169,6 @@ export function createQualityGovernor(maxPixelRatio: number): QualityGovernor {
     currentStep: () => stepIndex,
     currentPixelRatio: () => PIXEL_RATIO_STEPS[stepIndex],
     shadowsOff: () => shadowsOff,
+    isDegraded: () => stepIndex > initialStepIndex || shadowsOff,
   };
 }
